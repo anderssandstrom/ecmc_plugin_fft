@@ -3,11 +3,13 @@
 * ecmc is distributed subject to a Software License Agreement found
 * in file LICENSE that is included with this distribution. 
 *
-*  ecmcPluginExample.cpp
+*  ecmcPluginFFT.cpp
 *
 *  Created on: Mar 21, 2020
 *      Author: anderssandstrom
-*
+* Instructions:
+*   - IMPORTANT: Add "USR_CFLAGS +=-DECMC_PLUGIN_MODULE_NAME=${MODULE}" to GNUMakefile
+*   - All functions and ecmcPluginData struct must be declared static
 \*************************************************************************/
 
 // Needed to get headers in ecmc right...
@@ -30,11 +32,11 @@ static int    lastEcmcError   = 0;
 static char*  lastConfStr         = NULL;
 
 /** Optional. 
- *  Will be called once after successfull load into ecmc.
+ *  Will be called once after successful load into ecmc.
  *  Return value other than 0 will be considered error.
  *  configStr can be used for configuration parameters.
  **/
-int fftConstruct(char *configStr)
+static int fftConstruct(char *configStr)
 {
   //This module is allowed to load several times so no need to check if loaded
 
@@ -46,7 +48,7 @@ int fftConstruct(char *configStr)
 /** Optional function.
  *  Will be called once at unload.
  **/
-void fftDestruct(void)
+static void fftDestruct(void)
 {
   deleteAllFFTs();
   if(lastConfStr){
@@ -55,12 +57,12 @@ void fftDestruct(void)
 }
 
 /** Optional function.
- *  Will be called each realtime cycle if definded
- *  ecmcError: Error code of ecmc. Makes it posible for 
+ *  Will be called each realtime cycle if defined
+ *  ecmcError: Error code of ecmc. Makes it possible for 
  *  this plugin to react on ecmc errors
  *  Return value other than 0 will be considered to be an error code in ecmc.
  **/
-int fftRealtime(int ecmcError)
+static int fftRealtime(int ecmcError)
 { 
   lastEcmcError = ecmcError;
   return 0;
@@ -69,7 +71,7 @@ int fftRealtime(int ecmcError)
 /** Link to data source here since all sources should be availabe at this stage
  *  (for example ecmc PLC variables are defined only at enter of realtime)
  **/
-int fftEnterRT(){
+static int fftEnterRT(){
   return linkDataToFFTs();
 }
 
@@ -77,41 +79,41 @@ int fftEnterRT(){
  *  Will be called once just before leaving realtime mode
  *  Return value other than 0 will be considered error.
  **/
-int fftExitRT(void){
+static int fftExitRT(void){
   return 0;
 }
 
 // Plc function for clear of buffers
-double fft_clear(double index) {
+static double fft_clear(double index) {
   return (double)clearFFT((int)index);
 }
 
 // Plc function for enable
-double fft_enable(double index, double enable) {
+static double fft_enable(double index, double enable) {
   return (double)enableFFT((int)index, (int)enable);
 }
 
 // Plc function for trigg new measurement (will clear buffers)
-double fft_trigg(double index) {
+static double fft_trigg(double index) {
   return (double)triggFFT((int)index);
 }
 
 // Plc function for enable
-double fft_mode(double index, double mode) {
+static double fft_mode(double index, double mode) {
   return (double)modeFFT((int)index, (FFT_MODE)((int)mode));
 }
 
 // Plc function for enable
-double fft_stat(double index) {
+static double fft_stat(double index) {
   return (double)statFFT((int)index);
 }
 
 // Register data for plugin so ecmc know what to use
-struct ecmcPluginData pluginDataDef = {
+static struct ecmcPluginData pluginDataDef = {
   // Allways use ECMC_PLUG_VERSION_MAGIC
   .ifVersion = ECMC_PLUG_VERSION_MAGIC, 
   // Name 
-  .name = "ecmcPlugin_FFT",
+  .name = "ecmc_plugin_fft",
   // Description
   .desc = "FFT plugin for use with ecmc.",
   // Option description
