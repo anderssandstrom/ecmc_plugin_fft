@@ -60,6 +60,7 @@ void deleteAllFFTs() {
       delete (*pfft);
     }
   }
+  ffts.clear();
 }
 
 int  linkDataToFFTs() {

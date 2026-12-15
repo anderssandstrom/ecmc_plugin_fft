@@ -108,6 +108,11 @@ ecmcFFT::ecmcFFT(int   fftIndex,       // index of this object (if several is cr
   cfgDataSourceStr_ = NULL;
   cfgBreakTableStr_ = NULL;
   rawDataBuffer_    = NULL;
+  prepProcDataBuffer_ = NULL;
+  fftBufferInput_ = NULL;
+  fftBufferResult_ = NULL;
+  fftBufferResultAmp_ = NULL;
+  fftBufferXAxis_ = NULL;
   dataItem_         = NULL;
   dataItemInfo_     = NULL;
   fftDouble_        = NULL;
@@ -153,6 +158,7 @@ ecmcFFT::ecmcFFT(int   fftIndex,       // index of this object (if several is cr
   cfgMode_          = TRIGG;
   cfgScale_         =  1.0;
 
+  try {
   parseConfigStr(configStr); // Assigns all configs
   // Check valid nfft
   if(cfgNfft_ <= 0) {
@@ -197,44 +203,41 @@ ecmcFFT::ecmcFFT(int   fftIndex,       // index of this object (if several is cr
   // Allocate KissFFT
   fftDouble_ = new kissfft<double>(cfgNfft_,false);
   
+  // Finish parameter initialization before the worker can access the object.
+  initAsyn();
+
   // Create worker thread
   std::string threadname = "ecmc." ECMC_PLUGIN_ASYN_PREFIX + to_string(objectId_);
   if(epicsThreadCreate(threadname.c_str(), 0, 32768, f_worker, this) == NULL) {
     throw std::runtime_error("Error: Failed create worker thread.");
   }
-  
-  initAsyn();
+  } catch(...) {
+    releaseBuffers();
+    throw;
+  }
 }
 
 ecmcFFT::~ecmcFFT() {
-  // kill worker
-  destructs_ = 1;  // maybe need todo in other way..
-  doCalcEvent_.signal();
-
-  if(rawDataBuffer_) {
-    delete[] rawDataBuffer_;
-  }
-
-  if(prepProcDataBuffer_) {
-    delete[] prepProcDataBuffer_;
-  }
-  
-  // De register callback when unload
+  // Plugin teardown must run after ECMC has stopped invoking RT callbacks.
   if(callbackHandle_ >= 0) {
     dataItem_->deregDataUpdatedCallback(callbackHandle_);
   }
-  if(cfgDataSourceStr_) {
-    free(cfgDataSourceStr_);
-  }
-  if(cfgBreakTableStr_) {
-    free(cfgBreakTableStr_);
-  }  
-  if(fftDouble_) {
-    delete fftDouble_;
-  }
-  if (fftBufferInput_){
-    delete[] fftBufferInput_;
-  }  
+  destructs_.store(true);
+  doCalcEvent_.signal();
+  workerDoneEvent_.wait();
+  releaseBuffers();
+}
+
+void ecmcFFT::releaseBuffers() {
+  delete[] rawDataBuffer_;
+  delete[] prepProcDataBuffer_;
+  delete[] fftBufferInput_;
+  delete[] fftBufferResult_;
+  delete[] fftBufferResultAmp_;
+  delete[] fftBufferXAxis_;
+  delete fftDouble_;
+  free(cfgDataSourceStr_);
+  free(cfgBreakTableStr_);
 }
 
 void ecmcFFT::parseConfigStr(char *configStr) {
@@ -977,7 +980,8 @@ void ecmcFFT::doCalcWorker() {
     triggOnce_ = 0;    // Wait for next trigger if in trigg mode
     setIntegerParam(asynTriggId_,triggOnce_);
     fftWaitingForCalc_ = 0;
-  } 
+  }
+  workerDoneEvent_.signal();
 }
 
 asynStatus ecmcFFT::writeInt32(asynUser *pasynUser, epicsInt32 value) {

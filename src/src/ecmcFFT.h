@@ -13,6 +13,7 @@
 #define ECMC_FFT_H_
 
 #include <stdexcept>
+#include <atomic>
 #include "ecmcDataItem.h"
 #include "ecmcAsynPortDriver.h"
 #include "ecmcFFTDefs.h"
@@ -87,7 +88,7 @@ class ecmcFFT : public asynPortDriver {
   // ecmc callback handle for use when deregister at unload
   int                   callbackHandle_;
   int                   fftWaitingForCalc_;
-  int                   destructs_;
+  std::atomic<bool>     destructs_;
   int                   objectId_;           // Unique object id
   int                   triggOnce_;
   int                   cycleCounter_;
@@ -127,6 +128,8 @@ class ecmcFFT : public asynPortDriver {
 
   // Thread related
   epicsEvent            doCalcEvent_;
+  epicsEvent            workerDoneEvent_;
+  void                  releaseBuffers();
 
 
   // Some generic utility functions
