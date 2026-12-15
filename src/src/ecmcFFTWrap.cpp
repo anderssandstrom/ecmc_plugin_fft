@@ -38,6 +38,7 @@ int createFFT(char* configStr) {
   snprintf (portNameBuffer, ECMC_PLUGIN_MAX_PORTNAME_CHARS,
             ECMC_PLUGIN_PORTNAME_PREFIX "%d", fftObjCounter);
   try {
+    ffts.reserve(ffts.size() + 1);
     fft = new ecmcFFT(fftObjCounter, configStr, portNameBuffer);
   }
   catch(std::exception& e) {
@@ -58,9 +59,9 @@ void deleteAllFFTs() {
   for(std::vector<ecmcFFT*>::iterator pfft = ffts.begin(); pfft != ffts.end(); ++pfft) {
     if(*pfft) {
       delete (*pfft);
+      *pfft = NULL;
     }
   }
-  ffts.clear();
 }
 
 int  linkDataToFFTs() {
@@ -78,9 +79,18 @@ int  linkDataToFFTs() {
   return 0;
 }
 
+// Keep the PLC index aligned with the unique asyn port number after teardown.
+static ecmcFFT* getFFT(int index) {
+  ecmcFFT* fft = ffts.at(index);
+  if(!fft) {
+    throw std::out_of_range("FFT instance deleted");
+  }
+  return fft;
+}
+
 int enableFFT(int fftIndex, int enable) {
   try {
-    ffts.at(fftIndex)->setEnable(enable);
+    getFFT(fftIndex)->setEnable(enable);
   }
   catch(std::exception& e) {
     printf("Exception: %s. FFT index out of range.\n",e.what());
@@ -91,7 +101,7 @@ int enableFFT(int fftIndex, int enable) {
 
 int clearFFT(int fftIndex) {
   try {
-    ffts.at(fftIndex)->clearBuffers();
+    getFFT(fftIndex)->clearBuffers();
   }
   catch(std::exception& e) {
     printf("Exception: %s. FFT index out of range.\n",e.what());
@@ -102,7 +112,7 @@ int clearFFT(int fftIndex) {
 
 int triggFFT(int fftIndex) {
   try {
-    ffts.at(fftIndex)->triggFFT();
+    getFFT(fftIndex)->triggFFT();
   }
   catch(std::exception& e) {
     printf("Exception: %s. FFT index out of range.\n",e.what());
@@ -113,7 +123,7 @@ int triggFFT(int fftIndex) {
 
 int modeFFT(int fftIndex, FFT_MODE mode) {
   try {
-    ffts.at(fftIndex)->setModeFFT(mode);
+    getFFT(fftIndex)->setModeFFT(mode);
   }
   catch(std::exception& e) {
     printf("Exception: %s. FFT index out of range.\n",e.what());
@@ -124,7 +134,7 @@ int modeFFT(int fftIndex, FFT_MODE mode) {
 
 FFT_STATUS  statFFT(int fftIndex) {
   try {
-    return ffts.at(fftIndex)->getStatusFFT();
+    return getFFT(fftIndex)->getStatusFFT();
   }
   catch(std::exception& e) {
     printf("Exception: %s. FFT index out of range.\n",e.what());
