@@ -13,6 +13,7 @@
 #define ECMC_FFT_H_
 
 #include <stdexcept>
+#include <atomic>
 #include "ecmcDataItem.h"
 #include "ecmcAsynPortDriver.h"
 #include "ecmcFFTDefs.h"
@@ -67,7 +68,8 @@ class ecmcFFT : public asynPortDriver {
   void                  removeDCOffset();
   void                  removeLin();
   void                  initAsyn();
-  void                  updateStatus(FFT_STATUS status);  // Also updates asynparam
+  void                  updateStatus(FFT_STATUS status);
+  void                  publishScalars();
   static int            dataTypeSupported(ecmcEcDataType dt);
   bool                  verifyBreakTable();
 
@@ -81,21 +83,21 @@ class ecmcFFT : public asynPortDriver {
   std::complex<double>* fftBufferResult_;    // Result (complex)
   double*               fftBufferResultAmp_; // Resulting amplitude (abs of fftBufferResult_)
   double*               fftBufferXAxis_;     // FFT x axis with freqs
-  size_t                elementsInBuffer_;
+  std::atomic<size_t> elementsInBuffer_;
   double                ecmcSampleRateHz_;
   int                   dataSourceLinked_;   // To avoid link several times
   // ecmc callback handle for use when deregister at unload
   int                   callbackHandle_;
-  int                   fftWaitingForCalc_;
-  int                   destructs_;
+  std::atomic<int> fftWaitingForCalc_;
+  std::atomic<bool>     destructs_;
   int                   objectId_;           // Unique object id
-  int                   triggOnce_;
+  std::atomic<int> triggOnce_;
   int                   cycleCounter_;
   int                   ignoreCycles_;
   void                  *breakTable_;
   short                 lastBreakPoint_;
   double                scale_;              // Config: Data set size  
-  FFT_STATUS            status_;             // Status/state  (NO_STAT, IDLE, ACQ, CALC)
+  std::atomic<FFT_STATUS> status_;             // Status/state  (NO_STAT, IDLE, ACQ, CALC)
 
   // Config options
   char*                 cfgDataSourceStr_;   // Config: data source string
@@ -105,8 +107,8 @@ class ecmcFFT : public asynPortDriver {
   int                   cfgDcRemove_;        // Config: remove dc (average) 
   int                   cfgLinRemove_;       // Config: remove linear componet (by least square) 
   size_t                cfgNfft_;            // Config: Data set size
-  int                   cfgEnable_;          // Config: Enable data acq./calc.
-  FFT_MODE              cfgMode_;            // Config: Mode continous or triggered.
+  std::atomic<int> cfgEnable_;          // Config: Enable data acq./calc.
+  std::atomic<FFT_MODE> cfgMode_;            // Config: Mode continous or triggered.
   double                cfgFFTSampleRateHz_; // Config: Sample rate (defaults to ecmc rate)
   double                cfgScale_;
   double                cfgDataSampleRateHz_; // Config: Sample for data
@@ -127,6 +129,8 @@ class ecmcFFT : public asynPortDriver {
 
   // Thread related
   epicsEvent            doCalcEvent_;
+  epicsEvent            workerDoneEvent_;
+  void                  releaseBuffers();
 
 
   // Some generic utility functions

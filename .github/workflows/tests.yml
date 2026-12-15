@@ -1,0 +1,9 @@
+name: FFT standalone tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run numerical tests
+        run: bash tests/run.sh

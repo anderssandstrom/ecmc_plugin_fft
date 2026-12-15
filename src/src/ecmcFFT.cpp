@@ -30,6 +30,10 @@
 
 
 #include <sstream>
+#include <algorithm>
+#include <cmath>
+#include <cerrno>
+#include <climits>
 #include "ecmcFFT.h"
 #include "ecmcPluginClient.h"
 #include "ecmcAsynPortDriver.h"
@@ -59,8 +63,8 @@ void f_dataUpdatedCallback(uint8_t* data, size_t size, ecmcEcDataType dt, void* 
       printf("%s/%s:%d: Error: Callback object NULL.. Data will not be added to buffer.\n",
               __FILE__, __FUNCTION__, __LINE__);
       printMissingObjError = 0;
-      return;
     }
+    return;
   }
   ecmcFFT * fftObj = (ecmcFFT*)obj;
 
@@ -105,6 +109,11 @@ ecmcFFT::ecmcFFT(int   fftIndex,       // index of this object (if several is cr
   cfgDataSourceStr_ = NULL;
   cfgBreakTableStr_ = NULL;
   rawDataBuffer_    = NULL;
+  prepProcDataBuffer_ = NULL;
+  fftBufferInput_ = NULL;
+  fftBufferResult_ = NULL;
+  fftBufferResultAmp_ = NULL;
+  fftBufferXAxis_ = NULL;
   dataItem_         = NULL;
   dataItemInfo_     = NULL;
   fftDouble_        = NULL;
@@ -150,6 +159,7 @@ ecmcFFT::ecmcFFT(int   fftIndex,       // index of this object (if several is cr
   cfgMode_          = TRIGG;
   cfgScale_         =  1.0;
 
+  try {
   parseConfigStr(configStr); // Assigns all configs
   // Check valid nfft
   if(cfgNfft_ <= 0) {
@@ -157,7 +167,8 @@ ecmcFFT::ecmcFFT(int   fftIndex,       // index of this object (if several is cr
   }
 
   // Check valid sample rate
-  if(cfgFFTSampleRateHz_ <= 0) {
+  if(!std::isfinite(ecmcSampleRateHz_) || ecmcSampleRateHz_ <= 0 ||
+     !std::isfinite(cfgFFTSampleRateHz_) || cfgFFTSampleRateHz_ <= 0) {
     throw std::out_of_range("FFT Invalid sample rate"); 
   }
   if(cfgFFTSampleRateHz_ > ecmcSampleRateHz_) {
@@ -172,7 +183,11 @@ ecmcFFT::ecmcFFT(int   fftIndex,       // index of this object (if several is cr
 
   // Se if any data update cycles should be ignored
   // example ecmc 1000Hz, fft 100Hz then ignore 9 cycles (could be strange if not multiples)
-  ignoreCycles_ = ecmcSampleRateHz_ / cfgFFTSampleRateHz_ -1;
+  const double ignored = ecmcSampleRateHz_ / cfgFFTSampleRateHz_ - 1;
+  if(!std::isfinite(ignored) || ignored > INT_MAX) {
+    throw std::out_of_range("FFT sample rate divider out of range");
+  }
+  ignoreCycles_ = static_cast<int>(ignored);
 
   // set scale factor
   scale_ = 1.0 / ((double)cfgNfft_); // sqrt((double)cfgNfft_);
@@ -189,44 +204,41 @@ ecmcFFT::ecmcFFT(int   fftIndex,       // index of this object (if several is cr
   // Allocate KissFFT
   fftDouble_ = new kissfft<double>(cfgNfft_,false);
   
+  // Finish parameter initialization before the worker can access the object.
+  initAsyn();
+
   // Create worker thread
   std::string threadname = "ecmc." ECMC_PLUGIN_ASYN_PREFIX + to_string(objectId_);
   if(epicsThreadCreate(threadname.c_str(), 0, 32768, f_worker, this) == NULL) {
     throw std::runtime_error("Error: Failed create worker thread.");
   }
-  
-  initAsyn();
+  } catch(...) {
+    releaseBuffers();
+    throw;
+  }
 }
 
 ecmcFFT::~ecmcFFT() {
-  // kill worker
-  destructs_ = 1;  // maybe need todo in other way..
-  doCalcEvent_.signal();
-
-  if(rawDataBuffer_) {
-    delete[] rawDataBuffer_;
-  }
-
-  if(prepProcDataBuffer_) {
-    delete[] prepProcDataBuffer_;
-  }
-  
-  // De register callback when unload
+  // Plugin teardown must run after ECMC has stopped invoking RT callbacks.
   if(callbackHandle_ >= 0) {
     dataItem_->deregDataUpdatedCallback(callbackHandle_);
   }
-  if(cfgDataSourceStr_) {
-    free(cfgDataSourceStr_);
-  }
-  if(cfgBreakTableStr_) {
-    free(cfgBreakTableStr_);
-  }  
-  if(fftDouble_) {
-    delete fftDouble_;
-  }
-  if (fftBufferInput_){
-    delete[] fftBufferInput_;
-  }  
+  destructs_.store(true);
+  doCalcEvent_.signal();
+  workerDoneEvent_.wait();
+  releaseBuffers();
+}
+
+void ecmcFFT::releaseBuffers() {
+  delete[] rawDataBuffer_;
+  delete[] prepProcDataBuffer_;
+  delete[] fftBufferInput_;
+  delete[] fftBufferResult_;
+  delete[] fftBufferResultAmp_;
+  delete[] fftBufferXAxis_;
+  delete fftDouble_;
+  free(cfgDataSourceStr_);
+  free(cfgBreakTableStr_);
 }
 
 void ecmcFFT::parseConfigStr(char *configStr) {
@@ -265,7 +277,15 @@ void ecmcFFT::parseConfigStr(char *configStr) {
       // ECMC_PLUGIN_NFFT_OPTION_CMD (1/0)
       else if (!strncmp(pThisOption, ECMC_PLUGIN_NFFT_OPTION_CMD, strlen(ECMC_PLUGIN_NFFT_OPTION_CMD))) {
         pThisOption += strlen(ECMC_PLUGIN_NFFT_OPTION_CMD);
-        cfgNfft_ = atoi(pThisOption);
+        char* end = NULL;
+        errno = 0;
+        const long nfft = strtol(pThisOption, &end, 10);
+        if(errno == ERANGE || end == pThisOption || *end != '\0' ||
+           nfft <= 0 || nfft > INT_MAX) {
+          free(pOptions);
+          throw std::out_of_range("Invalid NFFT: expected positive integer");
+        }
+        cfgNfft_ = static_cast<size_t>(nfft);
       }
 
       // // ECMC_PLUGIN_APPLY_SCALE_OPTION_CMD (1/0)
@@ -341,16 +361,19 @@ void ecmcFFT::connectToDataSource() {
   
   dataItemInfo_ = dataItem_->getDataItemInfo();
 
+  // Validate the source before registering the callback.
+  if(!dataTypeSupported(dataItem_->getEcmcDataType()) ||
+     !getEcDataTypeByteSize(dataItem_->getEcmcDataType()) ||
+     !dataItem_->getEcmcDataElementSize()) {
+    throw std::invalid_argument("Data type not supported.");
+  }
+
   // Register data callback
   callbackHandle_ = dataItem_->regDataUpdatedCallback(f_dataUpdatedCallback, this);
   if (callbackHandle_ < 0) {
     throw std::runtime_error( "Failed to register data source callback.");
   }
 
-  // Check data source
-  if( !dataTypeSupported(dataItem_->getEcmcDataType()) ) {
-    throw std::invalid_argument( "Data type not supported." );
-  }
 
   // Add oversampling
   cfgDataSampleRateHz_ = cfgFFTSampleRateHz_ * dataItem_->getEcmcDataSize()/dataItem_->getEcmcDataElementSize();
@@ -386,11 +409,16 @@ void ecmcFFT::dataUpdatedCallback(uint8_t*       data,
     return; // Wait for trigger from plc or asyn
   }
 
+  const size_t dataElementSize = getEcDataTypeByteSize(dt);
+  if(!data || !dataElementSize) {
+    return;
+  }
+
   if(cfgDbgMode_) {
     printEcDataArray(data, size, dt, objectId_);
 
     if(elementsInBuffer_ == cfgNfft_) {
-      printf("Buffer full (%zu elements appended).\n",elementsInBuffer_);
+      printf("Buffer full (%zu elements appended).\n",elementsInBuffer_.load());
     }
   }
   
@@ -399,7 +427,7 @@ void ecmcFFT::dataUpdatedCallback(uint8_t*       data,
     if(!fftWaitingForCalc_){            
       // Perform calcs
       updateStatus(CALC);
-      fftWaitingForCalc_ = 1;
+      fftWaitingForCalc_.store(1, std::memory_order_release);
       doCalcEvent_.signal(); // let worker start
     }
     return;
@@ -407,10 +435,10 @@ void ecmcFFT::dataUpdatedCallback(uint8_t*       data,
 
   updateStatus(ACQ);
 
-  size_t dataElementSize = getEcDataTypeByteSize(dt);
-
   uint8_t *pData = data;
-  for(unsigned int i = 0; i < size / dataElementSize; ++i) {
+  const size_t count = std::min(size / dataElementSize,
+                                cfgNfft_ - elementsInBuffer_.load(std::memory_order_relaxed));
+  for(size_t i = 0; i < count; ++i) {
     //printf("dataElementSize=%d, size=%d\n",dataElementSize,size);
     switch(dt) {
       case ECMC_EC_U8:        
@@ -453,7 +481,8 @@ void ecmcFFT::dataUpdatedCallback(uint8_t*       data,
 
 void ecmcFFT::addDataToBuffer(double data) {
   
-  if(rawDataBuffer_ && (elementsInBuffer_ < cfgNfft_) ) {
+  const size_t index = elementsInBuffer_.load(std::memory_order_relaxed);
+  if(rawDataBuffer_ && index < cfgNfft_) {
     
     if( cfgBreakTableStr_ && interruptAccept ) {
       double breakData = data;
@@ -468,10 +497,9 @@ void ecmcFFT::addDataToBuffer(double data) {
       data = data * cfgScale_;
     }
 
-    rawDataBuffer_[elementsInBuffer_] = data;
-    prepProcDataBuffer_[elementsInBuffer_] = data;
+    rawDataBuffer_[index] = data;
+    elementsInBuffer_.store(index + 1, std::memory_order_relaxed);
   }
-  elementsInBuffer_ ++;
 }
 
 void ecmcFFT::clearBuffers() {
@@ -812,7 +840,7 @@ void ecmcFFT::initAsyn() {
   if( createParam(0, paramName.c_str(), asynParamInt32, &asynFFTModeId_ ) != asynSuccess ) {
     throw std::runtime_error("Failed create asyn parameter mode");
   }
-  setIntegerParam(asynFFTModeId_, (epicsInt32)cfgMode_);
+  setIntegerParam(asynFFTModeId_, static_cast<epicsInt32>(cfgMode_.load()));
 
   // Add fft "plugin.fft%d.status"
   paramName = ECMC_PLUGIN_ASYN_PREFIX + to_string(objectId_) + 
@@ -821,7 +849,7 @@ void ecmcFFT::initAsyn() {
   if( createParam(0, paramName.c_str(), asynParamInt32, &asynFFTStatId_ ) != asynSuccess ) {
     throw std::runtime_error("Failed create asyn parameter status");
   }
-  setIntegerParam(asynFFTStatId_, (epicsInt32)status_);
+  setIntegerParam(asynFFTStatId_, static_cast<epicsInt32>(status_.load()));
 
   // Add fft "plugin.fft%d.source"
   paramName = ECMC_PLUGIN_ASYN_PREFIX + to_string(objectId_) + 
@@ -839,7 +867,7 @@ void ecmcFFT::initAsyn() {
   if( createParam(0, paramName.c_str(), asynParamInt32, &asynTriggId_ ) != asynSuccess ) {
     throw std::runtime_error("Failed create asyn parameter trigg");
   }
-  setIntegerParam(asynTriggId_, (epicsInt32)triggOnce_);
+  setIntegerParam(asynTriggId_, static_cast<epicsInt32>(triggOnce_.load()));
 
   // Add fft "plugin.fft%d.fftxaxis"
   paramName = ECMC_PLUGIN_ASYN_PREFIX + to_string(objectId_) + 
@@ -875,7 +903,7 @@ void ecmcFFT::initAsyn() {
   if( createParam(0, paramName.c_str(), asynParamInt32, &asynElementsInBuffer_ ) != asynSuccess ) {
     throw std::runtime_error("Failed create asyn parameter trigg");
   }
-  setIntegerParam(asynElementsInBuffer_, (epicsInt32)elementsInBuffer_);
+  setIntegerParam(asynElementsInBuffer_, static_cast<epicsInt32>(elementsInBuffer_.load()));
 
   // Update integers
   callParamCallbacks();
@@ -890,18 +918,15 @@ std::string ecmcFFT::to_string(int value) {
 
 void ecmcFFT::setEnable(int enable) {
   cfgEnable_ = enable;
-  setIntegerParam(asynEnableId_, enable);
 }
   
 void ecmcFFT::triggFFT() {
   clearBuffers();
   triggOnce_ = 1;
-  setIntegerParam(asynTriggId_,0);
 }
 
 void ecmcFFT::setModeFFT(FFT_MODE mode) {
   cfgMode_ = mode;
-  setIntegerParam(asynFFTModeId_,(epicsInt32)mode);
 }
 
 FFT_STATUS ecmcFFT::getStatusFFT() {
@@ -909,11 +934,17 @@ FFT_STATUS ecmcFFT::getStatusFFT() {
 }
 
 void ecmcFFT::updateStatus(FFT_STATUS status) {
-  status_ = status;
-  setIntegerParam(asynFFTStatId_,(epicsInt32) status);
-  
-  setIntegerParam(asynElementsInBuffer_, (epicsInt32)elementsInBuffer_);
+  status_.store(status, std::memory_order_relaxed);
+}
 
+// Called only by the non-RT worker. Scalar monitors are refreshed at 10 Hz
+// while acquiring or idle, and around FFT calculations.
+void ecmcFFT::publishScalars() {
+  setIntegerParam(asynFFTStatId_, static_cast<epicsInt32>(status_.load()));
+  setIntegerParam(asynElementsInBuffer_, static_cast<epicsInt32>(elementsInBuffer_.load()));
+  setIntegerParam(asynEnableId_, cfgEnable_.load());
+  setIntegerParam(asynFFTModeId_, static_cast<epicsInt32>(cfgMode_.load()));
+  setIntegerParam(asynTriggId_, triggOnce_.load());
   callParamCallbacks();
 }
 
@@ -921,10 +952,16 @@ void ecmcFFT::updateStatus(FFT_STATUS status) {
 void ecmcFFT::doCalcWorker() {
 
   while(true) {
-    doCalcEvent_.wait();
+    doCalcEvent_.wait(0.1);
     if(destructs_) {
       break;
     }
+    publishScalars();
+    if(!fftWaitingForCalc_.load(std::memory_order_acquire)) {
+      continue;
+    }
+    // The RT callback writes only raw samples; prepare the working copy here.
+    memcpy(prepProcDataBuffer_, rawDataBuffer_, cfgNfft_ * sizeof(double));
     // Pre-process    
     removeDCOffset();  // Remove dc on rawdata
     removeLin();       // Remove fitted line
@@ -952,9 +989,10 @@ void ecmcFFT::doCalcWorker() {
     
     clearBuffers();
     triggOnce_ = 0;    // Wait for next trigger if in trigg mode
-    setIntegerParam(asynTriggId_,triggOnce_);
-    fftWaitingForCalc_ = 0;
-  } 
+    publishScalars();
+    fftWaitingForCalc_.store(0, std::memory_order_release);
+  }
+  workerDoneEvent_.signal();
 }
 
 asynStatus ecmcFFT::writeInt32(asynUser *pasynUser, epicsInt32 value) {
@@ -984,13 +1022,13 @@ asynStatus ecmcFFT::readInt32(asynUser *pasynUser, epicsInt32 *value) {
     *value = triggOnce_;
     return asynSuccess;
   }else if( function == asynFFTStatId_ ){
-    *value = (epicsInt32)status_;
+    *value = static_cast<epicsInt32>(status_.load());
     return asynSuccess;
   }else if( function == asynNfftId_ ){
     *value = (epicsInt32)cfgNfft_;
     return asynSuccess;
   }else if( function == asynElementsInBuffer_){
-    *value = (epicsInt32)elementsInBuffer_;
+    *value = static_cast<epicsInt32>(elementsInBuffer_.load());
     return asynSuccess;
   }
 
@@ -1005,7 +1043,7 @@ asynStatus ecmcFFT::readFloat64Array(asynUser *pasynUser, epicsFloat64 *value,
     if(nElements < ncopy) {
       ncopy = nElements;
     } 
-    memcpy (value, rawDataBuffer_, ncopy);
+    memcpy (value, rawDataBuffer_, ncopy * sizeof(*value));
     *nIn = ncopy;
     return asynSuccess;
   } else if( function == asynPPDataId_) {
@@ -1013,7 +1051,7 @@ asynStatus ecmcFFT::readFloat64Array(asynUser *pasynUser, epicsFloat64 *value,
     if(nElements < ncopy) {
       ncopy = nElements;
     } 
-    memcpy (value, prepProcDataBuffer_, ncopy);
+    memcpy (value, prepProcDataBuffer_, ncopy * sizeof(*value));
     *nIn = ncopy;
     return asynSuccess;
   } else if( function == asynFFTXAxisId_ ) {
@@ -1021,7 +1059,7 @@ asynStatus ecmcFFT::readFloat64Array(asynUser *pasynUser, epicsFloat64 *value,
     if(nElements < ncopy) {
       ncopy = nElements;
     } 
-    memcpy (value, fftBufferXAxis_, ncopy);
+    memcpy (value, fftBufferXAxis_, ncopy * sizeof(*value));
     *nIn = ncopy;
     return asynSuccess;
   } if( function == asynFFTAmpId_ ) {
@@ -1029,7 +1067,7 @@ asynStatus ecmcFFT::readFloat64Array(asynUser *pasynUser, epicsFloat64 *value,
     if(nElements < ncopy) {
       ncopy = nElements;
     } 
-    memcpy (value, fftBufferResultAmp_, ncopy);
+    memcpy (value, fftBufferResultAmp_, ncopy * sizeof(*value));
     *nIn = ncopy;
     return asynSuccess;
   }
@@ -1076,7 +1114,7 @@ int ecmcFFT::leastSquare(int n, const double y[], double* k, double* m){
   for (int x = 0; x < n; ++x){ 
     //simulate x by just index
     sumx  += x;
-    sumx2 += x * x;
+    sumx2 += static_cast<double>(x) * x;
     sumxy += x * y[x];
     sumy  += y[x];
     sumy2 += y[x] * y[x];
