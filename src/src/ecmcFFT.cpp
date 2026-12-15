@@ -30,6 +30,9 @@
 
 
 #include <sstream>
+#include <cmath>
+#include <cerrno>
+#include <climits>
 #include "ecmcFFT.h"
 #include "ecmcPluginClient.h"
 #include "ecmcAsynPortDriver.h"
@@ -59,8 +62,8 @@ void f_dataUpdatedCallback(uint8_t* data, size_t size, ecmcEcDataType dt, void* 
       printf("%s/%s:%d: Error: Callback object NULL.. Data will not be added to buffer.\n",
               __FILE__, __FUNCTION__, __LINE__);
       printMissingObjError = 0;
-      return;
     }
+    return;
   }
   ecmcFFT * fftObj = (ecmcFFT*)obj;
 
@@ -157,7 +160,8 @@ ecmcFFT::ecmcFFT(int   fftIndex,       // index of this object (if several is cr
   }
 
   // Check valid sample rate
-  if(cfgFFTSampleRateHz_ <= 0) {
+  if(!std::isfinite(ecmcSampleRateHz_) || ecmcSampleRateHz_ <= 0 ||
+     !std::isfinite(cfgFFTSampleRateHz_) || cfgFFTSampleRateHz_ <= 0) {
     throw std::out_of_range("FFT Invalid sample rate"); 
   }
   if(cfgFFTSampleRateHz_ > ecmcSampleRateHz_) {
@@ -172,7 +176,11 @@ ecmcFFT::ecmcFFT(int   fftIndex,       // index of this object (if several is cr
 
   // Se if any data update cycles should be ignored
   // example ecmc 1000Hz, fft 100Hz then ignore 9 cycles (could be strange if not multiples)
-  ignoreCycles_ = ecmcSampleRateHz_ / cfgFFTSampleRateHz_ -1;
+  const double ignored = ecmcSampleRateHz_ / cfgFFTSampleRateHz_ - 1;
+  if(!std::isfinite(ignored) || ignored > INT_MAX) {
+    throw std::out_of_range("FFT sample rate divider out of range");
+  }
+  ignoreCycles_ = static_cast<int>(ignored);
 
   // set scale factor
   scale_ = 1.0 / ((double)cfgNfft_); // sqrt((double)cfgNfft_);
@@ -265,7 +273,15 @@ void ecmcFFT::parseConfigStr(char *configStr) {
       // ECMC_PLUGIN_NFFT_OPTION_CMD (1/0)
       else if (!strncmp(pThisOption, ECMC_PLUGIN_NFFT_OPTION_CMD, strlen(ECMC_PLUGIN_NFFT_OPTION_CMD))) {
         pThisOption += strlen(ECMC_PLUGIN_NFFT_OPTION_CMD);
-        cfgNfft_ = atoi(pThisOption);
+        char* end = NULL;
+        errno = 0;
+        const long nfft = strtol(pThisOption, &end, 10);
+        if(errno == ERANGE || end == pThisOption || *end != '\0' ||
+           nfft <= 0 || nfft > INT_MAX) {
+          free(pOptions);
+          throw std::out_of_range("Invalid NFFT: expected positive integer");
+        }
+        cfgNfft_ = static_cast<size_t>(nfft);
       }
 
       // // ECMC_PLUGIN_APPLY_SCALE_OPTION_CMD (1/0)
@@ -341,16 +357,19 @@ void ecmcFFT::connectToDataSource() {
   
   dataItemInfo_ = dataItem_->getDataItemInfo();
 
+  // Validate the source before registering the callback.
+  if(!dataTypeSupported(dataItem_->getEcmcDataType()) ||
+     !getEcDataTypeByteSize(dataItem_->getEcmcDataType()) ||
+     !dataItem_->getEcmcDataElementSize()) {
+    throw std::invalid_argument("Data type not supported.");
+  }
+
   // Register data callback
   callbackHandle_ = dataItem_->regDataUpdatedCallback(f_dataUpdatedCallback, this);
   if (callbackHandle_ < 0) {
     throw std::runtime_error( "Failed to register data source callback.");
   }
 
-  // Check data source
-  if( !dataTypeSupported(dataItem_->getEcmcDataType()) ) {
-    throw std::invalid_argument( "Data type not supported." );
-  }
 
   // Add oversampling
   cfgDataSampleRateHz_ = cfgFFTSampleRateHz_ * dataItem_->getEcmcDataSize()/dataItem_->getEcmcDataElementSize();
@@ -384,6 +403,10 @@ void ecmcFFT::dataUpdatedCallback(uint8_t*       data,
   if (cfgMode_ == TRIGG && !triggOnce_ ) {
     updateStatus(IDLE);
     return; // Wait for trigger from plc or asyn
+  }
+
+  if(!data || !getEcDataTypeByteSize(dt)) {
+    return;
   }
 
   if(cfgDbgMode_) {
@@ -1005,7 +1028,7 @@ asynStatus ecmcFFT::readFloat64Array(asynUser *pasynUser, epicsFloat64 *value,
     if(nElements < ncopy) {
       ncopy = nElements;
     } 
-    memcpy (value, rawDataBuffer_, ncopy);
+    memcpy (value, rawDataBuffer_, ncopy * sizeof(*value));
     *nIn = ncopy;
     return asynSuccess;
   } else if( function == asynPPDataId_) {
@@ -1013,7 +1036,7 @@ asynStatus ecmcFFT::readFloat64Array(asynUser *pasynUser, epicsFloat64 *value,
     if(nElements < ncopy) {
       ncopy = nElements;
     } 
-    memcpy (value, prepProcDataBuffer_, ncopy);
+    memcpy (value, prepProcDataBuffer_, ncopy * sizeof(*value));
     *nIn = ncopy;
     return asynSuccess;
   } else if( function == asynFFTXAxisId_ ) {
@@ -1021,7 +1044,7 @@ asynStatus ecmcFFT::readFloat64Array(asynUser *pasynUser, epicsFloat64 *value,
     if(nElements < ncopy) {
       ncopy = nElements;
     } 
-    memcpy (value, fftBufferXAxis_, ncopy);
+    memcpy (value, fftBufferXAxis_, ncopy * sizeof(*value));
     *nIn = ncopy;
     return asynSuccess;
   } if( function == asynFFTAmpId_ ) {
@@ -1029,7 +1052,7 @@ asynStatus ecmcFFT::readFloat64Array(asynUser *pasynUser, epicsFloat64 *value,
     if(nElements < ncopy) {
       ncopy = nElements;
     } 
-    memcpy (value, fftBufferResultAmp_, ncopy);
+    memcpy (value, fftBufferResultAmp_, ncopy * sizeof(*value));
     *nIn = ncopy;
     return asynSuccess;
   }
@@ -1076,7 +1099,7 @@ int ecmcFFT::leastSquare(int n, const double y[], double* k, double* m){
   for (int x = 0; x < n; ++x){ 
     //simulate x by just index
     sumx  += x;
-    sumx2 += x * x;
+    sumx2 += static_cast<double>(x) * x;
     sumxy += x * y[x];
     sumy  += y[x];
     sumy2 += y[x] * y[x];
