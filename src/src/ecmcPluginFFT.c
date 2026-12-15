@@ -28,8 +28,7 @@ extern "C" {
 #include "ecmcFFTDefs.h"
 #include "ecmcFFTWrap.h"
 
-static int    lastEcmcError   = 0;
-static char*  lastConfStr         = NULL;
+
 
 /** Optional. 
  *  Will be called once after successful load into ecmc.
@@ -41,7 +40,6 @@ static int fftConstruct(char *configStr)
   //This module is allowed to load several times so no need to check if loaded
 
   // create FFT object and register data callback
-  lastConfStr = strdup(configStr);
   return createFFT(configStr);
 }
 
@@ -51,9 +49,6 @@ static int fftConstruct(char *configStr)
 static void fftDestruct(void)
 {
   deleteAllFFTs();
-  if(lastConfStr){
-    free(lastConfStr);
-  }
 }
 
 /** Optional function.
@@ -62,11 +57,7 @@ static void fftDestruct(void)
  *  this plugin to react on ecmc errors
  *  Return value other than 0 will be considered to be an error code in ecmc.
  **/
-static int fftRealtime(int ecmcError)
-{ 
-  lastEcmcError = ecmcError;
-  return 0;
-}
+
 
 /** Link to data source here since all sources should be availabe at this stage
  *  (for example ecmc PLC variables are defined only at enter of realtime)
@@ -135,7 +126,7 @@ static struct ecmcPluginData pluginDataDef = {
   // Optional destruct func, called once at unload. NULL if not definded.
   .destructFnc = fftDestruct,
   // Optional func that will be called each rt cycle. NULL if not definded.
-  .realtimeFnc = fftRealtime,
+  .realtimeFnc = NULL,
   // Optional func that will be called once just before enter realtime mode
   .realtimeEnterFnc = fftEnterRT,
   // Optional func that will be called once just before exit realtime mode
