@@ -418,7 +418,7 @@ void ecmcFFT::dataUpdatedCallback(uint8_t*       data,
     printEcDataArray(data, size, dt, objectId_);
 
     if(elementsInBuffer_ == cfgNfft_) {
-      printf("Buffer full (%zu elements appended).\n",elementsInBuffer_);
+      printf("Buffer full (%zu elements appended).\n",elementsInBuffer_.load());
     }
   }
   
